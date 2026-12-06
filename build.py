@@ -20,6 +20,7 @@
 import argparse
 import hashlib
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -52,15 +53,54 @@ def make_opener(proxy):
     return urllib.request.build_opener(h)
 
 
-def download(url, dst, proxy=None, timeout=180):
+def _verify_file(path, expected_sha256=None, verify_zip=False):
+    if not path.exists() or path.stat().st_size <= 0:
+        return False, "文件不存在或为空"
+    if expected_sha256:
+        actual = sha256(path).lower()
+        if actual != expected_sha256.lower():
+            return False, "SHA256 不匹配（期望 %s，实际 %s）" % (expected_sha256, actual)
+    if verify_zip:
+        try:
+            with zipfile.ZipFile(path) as zf:
+                bad = zf.testzip()
+                if bad is not None:
+                    return False, "zip 内部文件损坏：%s" % bad
+        except (zipfile.BadZipFile, OSError) as e:
+            return False, "zip 校验失败：%s" % e
+    return True, ""
+
+
+def download(url, dst, proxy=None, timeout=180, expected_sha256=None, verify_zip=False):
+    dst = Path(dst)
     if dst.exists() and dst.stat().st_size > 0:
-        log("  复用缓存 %s (%.1f MB)" % (dst.name, dst.stat().st_size / 1048576))
-        return dst
+        ok, reason = _verify_file(dst, expected_sha256=expected_sha256, verify_zip=verify_zip)
+        if ok:
+            log("  复用缓存 %s (%.1f MB)" % (dst.name, dst.stat().st_size / 1048576))
+            return dst
+        log("  缓存 %s 校验失败（%s），重新下载" % (dst.name, reason))
+        try:
+            dst.unlink()
+        except OSError:
+            pass
     dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dst.with_name(dst.name + ".tmp")
     log("  下载 %s" % url)
     req = urllib.request.Request(url, headers={"User-Agent": "build.py"})
-    with make_opener(proxy).open(req, timeout=timeout) as r, dst.open("wb") as f:
-        shutil.copyfileobj(r, f)
+    try:
+        with make_opener(proxy).open(req, timeout=timeout) as r, tmp.open("wb") as f:
+            shutil.copyfileobj(r, f)
+        ok, reason = _verify_file(tmp, expected_sha256=expected_sha256, verify_zip=verify_zip)
+        if not ok:
+            raise SystemExit("下载文件校验失败（%s）：%s" % (dst.name, reason))
+        os.replace(tmp, dst)
+    except BaseException:
+        if tmp.exists():
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+        raise
     log("  完成 %s (%.1f MB)" % (dst.name, dst.stat().st_size / 1048576))
     return dst
 
@@ -83,7 +123,8 @@ def pick_wheel(version, proxy=None):
     if not cands:
         raise SystemExit("PyPI 上找不到 win_amd64 + abi3 的 pycryptodome 轮子")
     c = cands[0]
-    return c["filename"], c["url"]
+    digest = (c.get("digests") or {}).get("sha256")
+    return c["filename"], c["url"], digest
 
 
 def check_leaks(tool_dir):
@@ -116,7 +157,10 @@ def self_test(stage):
         "import sqlite3",
         "import Crypto.Cipher.AES",
         "import sys; sys.path.insert(0, %r); import naming, sns_db, ios_find, "
-        "downloader, isaac64, android_prep, ui" % str(tool),
+        "downloader, isaac64, android_prep, ui, main, backup_one" % str(tool),
+        "import sys; sys.path.insert(0, %r); import android_prep; "
+        "p = android_prep.find_decryptor(); assert p and p.exists(); "
+        "android_prep._load_decryptor_module(p)" % str(tool),
     ]
     for code in checks:
         r = subprocess.run([str(py), "-c", code], capture_output=True, text=True)
@@ -129,6 +173,7 @@ def main():
     ap = argparse.ArgumentParser(description="构建离线发行包")
     ap.add_argument("--version", default="dev", help="版本号，用于产物文件名")
     ap.add_argument("--python", default="3.12.10", help="嵌入式 Python 版本")
+    ap.add_argument("--python-sha256", default=None, help="嵌入式 Python 压缩包预期 SHA256（可选）")
     ap.add_argument("--pycryptodome", default="4.0.1", help="pycryptodome 版本，或 latest")
     ap.add_argument("--out", default="dist", help="产物目录")
     ap.add_argument("--cache", default=".build-cache", help="下载缓存目录")
@@ -148,7 +193,8 @@ def main():
 
     log("== 2/6 嵌入式 Python %s ==" % args.python)
     pyzip = download(PY_URL.format(v=args.python),
-                     cache / ("python-%s-embed-amd64.zip" % args.python), args.proxy)
+                     cache / ("python-%s-embed-amd64.zip" % args.python),
+                     args.proxy, expected_sha256=args.python_sha256, verify_zip=True)
     with zipfile.ZipFile(pyzip) as z:
         z.extractall(stage / "vendor" / "python")
 
@@ -162,11 +208,12 @@ def main():
     log("  已配置 %s" % pths[0].name)
 
     log("== 3/6 pycryptodome %s ==" % args.pycryptodome)
-    fname, furl = pick_wheel(args.pycryptodome, args.proxy)
-    whl = download(furl, cache / fname, args.proxy)
+    fname, furl, fsha = pick_wheel(args.pycryptodome, args.proxy)
+    whl = download(furl, cache / fname, args.proxy,
+                   expected_sha256=fsha, verify_zip=True)
     with zipfile.ZipFile(whl) as z:
         z.extractall(stage / "vendor" / "pylibs")
-    log("  %s" % fname)
+    log("  %s（SHA256 已校验）" % fname)
 
     log("== 4/6 复制源码并检查泄露 ==")
     n = 0
@@ -176,7 +223,7 @@ def main():
     check_leaks(stage / "tool")
     log("  %d 个模块，未发现本地路径 / wxid" % n)
 
-    log("== 5/6 第三方解密工具 ==")
+    log("== 5/6 第三方解密工具与许可证 ==")
     dec = THIRD / "kobackup_decrypt.py"
     if not dec.exists():
         raise SystemExit("缺少 %s\n（MIT 许可的第三方工具，需放在 third_party/kobackup-decrypt/）" % dec)
@@ -184,7 +231,11 @@ def main():
     lic = THIRD / "LICENSE"
     if lic.exists():
         shutil.copy2(lic, stage / "vendor" / "kobackup-decrypt" / "LICENSE")
-    log("  kobackup_decrypt.py%s" % (" + LICENSE" if lic.exists() else ""))
+    for doc in ("LICENSE", "README.md"):
+        src_doc = ROOT / doc
+        if src_doc.exists():
+            shutil.copy2(src_doc, stage / doc)
+    log("  kobackup_decrypt.py%s + LICENSE / README.md" % (" + LICENSE" if lic.exists() else ""))
 
     write_launcher(stage)
 

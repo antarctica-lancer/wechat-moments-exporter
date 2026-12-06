@@ -46,18 +46,29 @@ def _is_moments_file(name):
     return _is_moments_name(name)
 
 
+def _is_contact_name(name):
+    return name.lower() == CONTACT_NAME.lower()
+
+
 def _is_contact_file(name):
     """含 -wal / -shm 后缀也算。"""
     low = name.lower()
     for suf in ("-wal", "-shm"):
         if low.endswith(suf):
-            name = name[:-len(suf)]
+            low = low[:-len(suf)]
             break
-    return name == CONTACT_NAME
+    return low == CONTACT_NAME.lower()
 
 
 def _is_wanted_file(base):
     return _is_contact_file(base) or _is_moments_file(base)
+
+
+def _safe_seg(seg, fallback="unknown"):
+    cleaned = re.sub(r"[^A-Za-z0-9._-]", "_", (seg or "").strip())
+    if not cleaned or cleaned in (".", ".."):
+        return fallback
+    return cleaned
 
 
 def _ro_connect(p):
@@ -90,29 +101,78 @@ def _is_sqlite(p):
 def _has_mywc(p):
     if not _is_sqlite(p):
         return False
+    con = None
     try:
         con = _ro_connect(p)
         n = con.execute(
             "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name LIKE 'MyWC%'"
         ).fetchone()[0]
-        con.close()
         return n > 0
     except sqlite3.Error:
         return False
+    finally:
+        if con is not None:
+            con.close()
 
 
 def _stats(db):
+    con = None
     try:
         con = _ro_connect(db)
         tabs = [r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")]
-        myc = sum(1 for t in tabs if t.startswith("MyWC01_"))
+        mywc_tabs = [t for t in tabs if t.startswith("MyWC01_")]
+        myc = len(mywc_tabs)
         tl = 0
         if "MyWC_Timeline01" in tabs:
             tl = con.execute("SELECT COUNT(*) FROM MyWC_Timeline01").fetchone()[0]
-        con.close()
+        if tl == 0 and "MyWC_DataItem01" in tabs:
+            tl = con.execute("SELECT COUNT(*) FROM MyWC_DataItem01").fetchone()[0]
+        if tl == 0 and mywc_tabs:
+            for t in mywc_tabs:
+                qname = t.replace('"', '""')
+                try:
+                    n = con.execute('SELECT COUNT(*) FROM "%s"' % qname).fetchone()[0]
+                except sqlite3.Error:
+                    continue
+                if n > 0:
+                    tl = n
+                    break
         return len(tabs), myc, tl
     except sqlite3.Error:
         return 0, 0, 0
+    finally:
+        if con is not None:
+            con.close()
+
+
+def _choose_best_db(dbs):
+    """在同账号的多个 wc*_*.db 候选中择优（必须含 MyWC* 表，按记录数/表数/体积降序）。"""
+    best_db = None
+    best_score = None
+    for db in dbs:
+        if not _has_mywc(db):
+            continue
+        tables, myc, tl = _stats(db)
+        try:
+            size = Path(db).stat().st_size
+        except OSError:
+            size = 0
+        score = (tl, myc, tables, size)
+        if best_score is None or score > best_score:
+            best_score = score
+            best_db = db
+    return best_db
+
+
+def _finalize_accounts(accounts):
+    """所有文件（含 -wal/-shm）就位后，再为每个账号选出最优主朋友圈库。"""
+    out = []
+    for a in accounts.values():
+        best = _choose_best_db(a.get("dbs") or [])
+        if best is None:
+            continue
+        out.append({"label": a["label"], "db": best, "contact": a.get("contact")})
+    return out
 
 
 def _copy_with_wal(src, dst_dir):
@@ -148,9 +208,9 @@ def _accounts_from_manifest(manifest_path, backup_root, out_root):
             "(relativePath LIKE '%wc%.db%' OR relativePath LIKE ?)",
             (WECHAT_DOMAIN, "%" + CONTACT_NAME + "%")).fetchall()
     except sqlite3.Error as e:
-        con.close()
         raise RuntimeError("这个 iOS 备份的 Manifest.db 结构不认识（可能版本太老）：%s" % e)
-    con.close()
+    finally:
+        con.close()
 
     accounts = {}
     for file_id, rel in rows:
@@ -163,16 +223,16 @@ def _accounts_from_manifest(manifest_path, backup_root, out_root):
             continue
         parts = rel_p.parts
         acct = parts[1] if len(parts) > 2 and parts[0] == "Documents" else "unknown"
-        dst_dir = Path(out_root) / "ios" / acct / rel_p.parent.name
+        dst_dir = Path(out_root) / "ios" / _safe_seg(acct) / _safe_seg(rel_p.parent.name, "sub")
         dst_dir.mkdir(parents=True, exist_ok=True)
         dst = dst_dir / base
         shutil.copy2(src, dst)
-        a = accounts.setdefault(acct, {"label": acct, "db": None, "contact": None})
-        if base == CONTACT_NAME:
+        a = accounts.setdefault(acct, {"label": acct, "dbs": [], "contact": None})
+        if _is_contact_name(base):
             a["contact"] = dst
         elif _is_moments_name(base):
-            a["db"] = dst
-    return [a for a in accounts.values() if a["db"]]
+            a["dbs"].append(dst)
+    return _finalize_accounts(accounts)
 
 
 # ------------------------------------------------------------------ App 容器
@@ -183,23 +243,42 @@ def _accounts_from_container(root, out_root=None):
     cands = set()
     for pat in ("wc*_*.db", "wc*.db"):
         cands.update(root.rglob(pat))
-    for db in sorted(cands):
-        if not _is_moments_name(db.name):
+
+    def _stage_db(db_path, acct, idx):
+        if out_root is None:
+            return db_path
+        dst_dir = Path(out_root) / "container" / _safe_seg(acct) / ("wc_%d" % idx)
+        return _copy_with_wal(db_path, dst_dir)
+
+    def _stage_contact(contact_path, acct):
+        if contact_path is None or out_root is None:
+            return contact_path
+        dst_dir = Path(out_root) / "container" / _safe_seg(acct) / "DB"
+        return _copy_with_wal(contact_path, dst_dir)
+
+    for idx, db in enumerate(sorted(cands)):
+        if not db.is_file() or not _is_moments_name(db.name):
             continue
-        if not _has_mywc(db):
+        if not _is_sqlite(db):
             continue
         acct = db.parent.parent.name if db.parent.name == "wc" else db.parent.name
-        contact = None
-        for cand in (db.parent.parent / "DB" / CONTACT_NAME,
-                     db.parent.parent / CONTACT_NAME):
-            if cand.exists():
-                contact = cand
-                break
-        accounts[acct] = {"label": acct, "db": db, "contact": contact}
+        # 先连同 -wal/-shm 拷贝到临时目录再打开，绝不触碰/修改原始备份目录
+        staged_db = _stage_db(db, acct, idx)
+        if not _has_mywc(staged_db):
+            continue
+        a = accounts.setdefault(acct, {"label": acct, "dbs": [], "contact": None})
+        a["dbs"].append(staged_db)
+        if a["contact"] is None:
+            for cand in (db.parent.parent / "DB" / CONTACT_NAME,
+                         db.parent.parent / CONTACT_NAME):
+                if cand.is_file():
+                    a["contact"] = _stage_contact(cand, acct)
+                    break
 
     # 名字找不到 → 按内容找（覆盖改了文件名的各种导出工具）
     if not accounts:
-        for p in root.rglob("*"):
+        idx = 0
+        for p in sorted(root.rglob("*")):
             if not p.is_file():
                 continue
             if p.suffix.lower() not in (".db", ".sqlite", ".sqlite3", ""):
@@ -209,29 +288,54 @@ def _accounts_from_container(root, out_root=None):
                     continue
             except OSError:
                 continue
-            if _has_mywc(p):
-                acct = p.parent.parent.name if p.parent.name == "wc" else p.parent.name
-                accounts[acct] = {"label": acct, "db": p, "contact": None}
-    return list(accounts.values())
+            if not _is_sqlite(p):
+                continue
+            acct = p.parent.parent.name if p.parent.name == "wc" else p.parent.name
+            staged_db = _stage_db(p, acct, idx)
+            idx += 1
+            if _has_mywc(staged_db):
+                a = accounts.setdefault(acct, {"label": acct, "dbs": [], "contact": None})
+                a["dbs"].append(staged_db)
+    return _finalize_accounts(accounts)
 
 
 # ------------------------------------------------------------------ zip
+
+def _safe_extract_zip_member(zf, info, dst_root):
+    """将 zip 条目流式安全解压到 dst_root 下，归一化反斜杠并防止路径穿越。"""
+    norm = str(info.filename).replace("\\", "/")
+    if norm.endswith("/"):
+        return None
+    parts = [p for p in norm.split("/") if p and p not in (".", "..") and not p.endswith(":")]
+    if not parts:
+        return None
+    dst = Path(dst_root).joinpath(*parts)
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    with zf.open(info, "r") as src_f, open(dst, "wb") as out_f:
+        shutil.copyfileobj(src_f, out_f, 1024 * 1024)
+    return dst
+
 
 def _accounts_from_zip(zpath, out_root):
     out = Path(out_root) / "unzip"
     out.mkdir(parents=True, exist_ok=True)
     with zipfile.ZipFile(zpath) as zf:
-        names = zf.namelist()
+        infos = [info for info in zf.infolist() if not info.is_dir()]
+        norm_to_info = {}
+        for info in infos:
+            norm = str(info.filename).replace("\\", "/")
+            if not norm.endswith("/"):
+                norm_to_info[norm] = info
 
         # 情形 A：zip 里是 iTunes 备份（含 Manifest.db）→ 只解微信那几个文件
-        man = [n for n in names if str(n).replace("\\", "/").endswith("Manifest.db")]
+        man = [k for k in norm_to_info if k.rsplit("/", 1)[-1] == "Manifest.db"]
         if man:
-            man_name = man[0]
-            prefix = str(man_name).replace("\\", "/")[:-len("Manifest.db")]
-            plist_name = prefix + "Manifest.plist"
-            if plist_name in names:
+            man_key = man[0]
+            prefix = man_key[:-len("Manifest.db")]
+            plist_key = prefix + "Manifest.plist"
+            if plist_key in norm_to_info:
                 try:
-                    info = plistlib.loads(zf.read(plist_name))
+                    info = plistlib.loads(zf.read(norm_to_info[plist_key]))
                 except Exception:
                     info = {}
                 if info.get("IsEncrypted"):
@@ -239,7 +343,11 @@ def _accounts_from_zip(zpath, out_root):
                         "这个 iOS 备份是【加密】的，工具读不了。\n"
                         "请重新做一个不勾选「加密本地备份」的备份。")
             man_path = out / "_Manifest.db"
-            man_path.write_bytes(zf.read(man_name))
+            man_path.write_bytes(zf.read(norm_to_info[man_key]))
+            for suf in ("-wal", "-shm"):
+                wk = man_key + suf
+                if wk in norm_to_info:
+                    (out / ("_Manifest.db" + suf)).write_bytes(zf.read(norm_to_info[wk]))
             con = _ro_connect(man_path)
             try:
                 rows = con.execute(
@@ -247,43 +355,66 @@ def _accounts_from_zip(zpath, out_root):
                     "(relativePath LIKE '%wc%.db%' OR relativePath LIKE ?)",
                     (WECHAT_DOMAIN, "%" + CONTACT_NAME + "%")).fetchall()
             except sqlite3.Error as e:
-                con.close()
                 raise RuntimeError("zip 里的 Manifest.db 结构不认识（可能版本太老）：%s" % e)
-            con.close()
+            finally:
+                con.close()
             accounts = {}
             for file_id, rel in rows:
                 rel_p = Path(str(rel).replace("\\", "/"))
                 if not _is_wanted_file(rel_p.name):
                     continue
-                member = prefix + file_id[:2] + "/" + file_id
-                try:
-                    data = zf.read(member)
-                except KeyError:
+                member_key = prefix + file_id[:2] + "/" + file_id
+                minfo = norm_to_info.get(member_key)
+                if minfo is None:
                     continue
                 parts = rel_p.parts
                 acct = parts[1] if len(parts) > 2 and parts[0] == "Documents" else "unknown"
-                dst_dir = out / "ios" / acct / rel_p.parent.name
+                dst_dir = out / "ios" / _safe_seg(acct) / _safe_seg(rel_p.parent.name, "sub")
                 dst_dir.mkdir(parents=True, exist_ok=True)
                 dst = dst_dir / rel_p.name
-                dst.write_bytes(data)
-                a = accounts.setdefault(acct, {"label": acct, "db": None, "contact": None})
-                if rel_p.name == CONTACT_NAME:
+                with zf.open(minfo, "r") as src_f, open(dst, "wb") as out_f:
+                    shutil.copyfileobj(src_f, out_f, 1024 * 1024)
+                a = accounts.setdefault(acct, {"label": acct, "dbs": [], "contact": None})
+                if _is_contact_name(rel_p.name):
                     a["contact"] = dst
                 elif _is_moments_name(rel_p.name):
-                    a["db"] = dst
-            return [a for a in accounts.values() if a["db"]]
+                    a["dbs"].append(dst)
+            return _finalize_accounts(accounts)
 
-        # 情形 B：zip 里直接是 App 容器 → 只解需要的
-        targets = [n for n in names
-                   if _is_wanted_file(str(n).replace("\\", "/").rsplit("/", 1)[-1])]
+        # 情形 B：zip 里直接是 App 容器 → 只解需要的文件（禁止盲目整包解压）
+        targets = [info for norm, info in norm_to_info.items()
+                   if _is_wanted_file(norm.rsplit("/", 1)[-1])]
         if not targets:
-            targets = names
-        for n in targets:
+            # 名字被改过时：仅流式嗅探体积合理的 SQLite 候选文件及伴随 -wal/-shm
+            picked = []
+            picked_keys = set()
+            for norm, info in norm_to_info.items():
+                if info.file_size > 600 * 1024 * 1024:
+                    continue
+                base = norm.rsplit("/", 1)[-1]
+                suf = Path(base).suffix.lower()
+                if suf not in (".db", ".sqlite", ".sqlite3", ""):
+                    continue
+                try:
+                    with zf.open(info, "r") as f:
+                        hdr = f.read(16)
+                except Exception:
+                    continue
+                if hdr.startswith(b"SQLite format 3"):
+                    picked.append(info)
+                    picked_keys.add(norm)
+                    for wal_suf in ("-wal", "-shm"):
+                        wk = norm + wal_suf
+                        if wk in norm_to_info and wk not in picked_keys:
+                            picked.append(norm_to_info[wk])
+                            picked_keys.add(wk)
+            targets = picked
+        for info in targets:
             try:
-                zf.extract(n, out)
+                _safe_extract_zip_member(zf, info, out)
             except Exception:
                 pass
-    return locate_ios(out, out_root)
+    return _accounts_from_container(out, out_root)
 
 
 def _is_tar(p):
@@ -310,16 +441,22 @@ def _accounts_from_tar(tpath, out_root):
             parts = Path(n).parts
             acct = parts[-3] if len(parts) >= 3 and parts[-2] in ("wc", "DB") else "unknown"
             sub = "wc" if _is_moments_file(base) else "DB"
-            dst_dir = out / "ios" / acct / sub
+            dst_dir = out / "ios" / _safe_seg(acct) / sub
             dst_dir.mkdir(parents=True, exist_ok=True)
             dst = dst_dir / base
-            dst.write_bytes(tf.extractfile(m).read())
-            a = accounts.setdefault(acct, {"label": acct, "db": None, "contact": None})
-            if base == CONTACT_NAME:
+            fobj = tf.extractfile(m)
+            if fobj is None:
+                continue
+            try:
+                dst.write_bytes(fobj.read())
+            finally:
+                fobj.close()
+            a = accounts.setdefault(acct, {"label": acct, "dbs": [], "contact": None})
+            if _is_contact_name(base):
                 a["contact"] = dst
             elif _is_moments_name(base):
-                a["db"] = dst
-    return [a for a in accounts.values() if a["db"]]
+                a["dbs"].append(dst)
+    return _finalize_accounts(accounts)
 
 
 # ------------------------------------------------------------------ 统一入口
@@ -344,12 +481,14 @@ def locate_ios(source, workdir=None):
             elif _is_tar(src):
                 accounts = _accounts_from_tar(src, workdir)
             elif src.suffix.lower() in (".db", ".sqlite", ".sqlite3"):
-                if _has_mywc(src):
-                    accounts = [{"label": src.stem, "db": src, "contact": None}]
-                elif _is_sqlite(src):
-                    raise RuntimeError(
-                        "这个 .db 不是 iOS 朋友圈库（没有 MyWC_* 表）。\n"
-                        "  如果它是安卓的 SnsMicroMsg.db，请在第 1 步选「华为」或「我有数据库」。")
+                if _is_sqlite(src):
+                    staged = _copy_with_wal(src, Path(workdir) / "single")
+                    if _has_mywc(staged):
+                        accounts = [{"label": src.stem, "db": staged, "contact": None}]
+                    else:
+                        raise RuntimeError(
+                            "这个 .db 不是 iOS 朋友圈库（没有 MyWC_* 表）。\n"
+                            "  如果它是安卓的 SnsMicroMsg.db，请在第 1 步选「华为」或「我有数据库」。")
                 else:
                     accounts = []
         elif src.is_dir():

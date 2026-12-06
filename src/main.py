@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 """微信朋友圈图片导出 —— 六步交互式工具（纯标准库）。"""
+import hashlib
 import os
 import re
 import shutil
@@ -68,13 +69,30 @@ _WIN_RESERVED = {
 
 
 def safe_folder(name, fallback):
-    n = re.sub(r'[\\/:*?"<>|]', "_", (name or "").strip()).strip(" .")
+    n = re.sub(r'[\\/:*?"<>|\x00-\x1f]', "_", (name or "").strip()).strip(" .")
     n = n[:40].rstrip(" .")
     if not n:
-        return fallback
-    if n.upper() in _WIN_RESERVED:
-        n += "_"
+        n = re.sub(r'[\\/:*?"<>|\x00-\x1f]', "_", (fallback or "").strip()).strip(" .") or "unknown"
+    head, dot, tail = n.partition(".")
+    if head.upper() in _WIN_RESERVED:
+        n = (head + "_" + dot + tail) if dot else (head + "_")
     return n
+
+
+def assign_folders(rows):
+    """为每位发布者分配不冲突的输出目录名（同备注/昵称按 wxid 短哈希区分）。"""
+    bases = [safe_folder(r["label"] or r["nick"], r["wxid"]) for r in rows]
+    counts = {}
+    for b in bases:
+        k = b.lower()
+        counts[k] = counts.get(k, 0) + 1
+    for r, b in zip(rows, bases):
+        if counts[b.lower()] > 1:
+            h = hashlib.md5(str(r["wxid"]).encode("utf-8")).hexdigest()[:4]
+            r["folder"] = safe_folder("%s_%s" % (b[:35].rstrip(" ."), h), r["wxid"])
+        else:
+            r["folder"] = b
+    return rows
 
 
 def build_rows(people, names):
@@ -96,7 +114,7 @@ def build_rows(people, names):
             "known": w in names,
         })
     rows.sort(key=lambda r: -r["imgs"])
-    return rows
+    return assign_folders(rows)
 
 
 def render_list(rows, page, has_names, note, total_imgs):
@@ -185,7 +203,7 @@ def confirm_person(row, people):
 
 def do_download(row, people, out_root):
     posts = people[row["wxid"]]
-    folder = safe_folder(row["label"] or row["nick"], row["wxid"])
+    folder = row.get("folder") or safe_folder(row["label"] or row["nick"], row["wxid"])
     out_dir = Path(out_root) / folder
     maxlen = naming.maxlen_for(out_dir)
 
@@ -193,7 +211,8 @@ def do_download(row, people, out_root):
         print(ui.c("  注意：保存路径较长，文件名里的文字会自动缩短", "33"))
     est = row["imgs"] * 170 * 1024
     try:
-        free = shutil.disk_usage(str(out_dir.anchor or out_dir)).free
+        disk_target = out_dir.resolve().parent
+        free = shutil.disk_usage(str(disk_target if disk_target.exists() else (out_dir.anchor or "."))).free
     except OSError:
         free = None
     if free is not None and free < est * 1.2:
@@ -265,19 +284,16 @@ def scan_source(kind, src, password, out_root):
 
     if kind == "2":
         print()
-        print("  开始解密华为备份（首次会比较慢，8.5 GB 要解一会）…")
+        print("  开始流式解密华为备份并提取朋友圈数据库（耗时取决于备份体积）…")
         print()
-        cnt = [0]
 
         def on_line(s):
-            cnt[0] += 1
-            low = s.lower()
-            if cnt[0] % 10 == 0 or "merged" in low or "error" in low or "fail" in low:
-                print("    " + s[:100])
+            print("    " + s[:100])
 
-        db = android_prep.decrypt_and_extract(
-            src, password, Path(out_root) / "_work", on_line=on_line)
-        people = sns_db.scan_android(db)
+        with tempfile.TemporaryDirectory(prefix="wxand_") as td:
+            db = android_prep.decrypt_and_extract(
+                src, password, Path(td), on_line=on_line)
+            people = sns_db.scan_android(db)
         return people, {}, "来源：华为备份（通讯录加密，无法区分好友）"
 
     k = sns_db.detect_kind(src)
@@ -338,6 +354,9 @@ def run():
     if kind == "3":
         print("  请把 .db 文件拖进来（或粘贴完整路径）")
         print(ui.c("  支持 SnsMicroMsg.db（安卓）和 wc005_008.db（iOS）", "90"))
+    elif kind == "2":
+        print("  请把华为备份文件夹拖进来（或粘贴完整路径）")
+        print(ui.c("  需包含 info.xml 与 com.tencent.mm*.tar", "90"))
     else:
         print("  请把备份文件夹拖进来（或粘贴完整路径）")
         print(ui.c("  zip 文件也可以直接拖", "90"))

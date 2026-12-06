@@ -7,7 +7,7 @@
 
 iOS：MyWC_Timeline01 / MyWC_DataItem01 的 Buffer
   顶层 field 2=Id 5=wxid 6=昵称 7=时间 23=正文
-  媒体项用正则从原始字节抠（已验证实现）
+  媒体项从原始字节中按 URL 锚点 + protobuf 顺序提取
 """
 import datetime as dt
 import re
@@ -20,12 +20,21 @@ TZ = dt.timezone(dt.timedelta(hours=8))
 def _ro_connect(db_path):
     return sqlite3.connect(Path(db_path).resolve().as_uri() + "?mode=ro", uri=True)
 
+def _safe_dt(ts):
+    if not isinstance(ts, (int, float)) or ts <= 0:
+        return dt.datetime(1970, 1, 1, tzinfo=TZ)
+    try:
+        return dt.datetime.fromtimestamp(ts, TZ)
+    except (OSError, OverflowError, ValueError):
+        return dt.datetime(1970, 1, 1, tzinfo=TZ)
+
+
 # ---------------------------------------------------------------- protobuf
 
 def _rv(buf, i):
     r = s = 0
     while True:
-        if i >= len(buf):
+        if i >= len(buf) or s > 63:
             raise ValueError
         c = buf[i]
         i += 1
@@ -38,7 +47,8 @@ def _rv(buf, i):
 def _parse(buf):
     out = []
     i = 0
-    while i < len(buf):
+    n = len(buf)
+    while i < n:
         try:
             tag, i = _rv(buf, i)
             f, wt = tag >> 3, tag & 7
@@ -48,12 +58,18 @@ def _parse(buf):
                 v, i = _rv(buf, i)
             elif wt == 2:
                 ln, i = _rv(buf, i)
+                if ln < 0 or i + ln > n:
+                    break
                 v = buf[i:i + ln]
                 i += ln
             elif wt == 5:
+                if i + 4 > n:
+                    break
                 v = buf[i:i + 4]
                 i += 4
             elif wt == 1:
+                if i + 8 > n:
+                    break
                 v = buf[i:i + 8]
                 i += 8
             else:
@@ -76,12 +92,15 @@ def _txt(b):
 def scan_android(db_path):
     """返回 {wxid: [post, ...]}，post = {snsId,time,text,media[]}"""
     con = _ro_connect(db_path)
-    rows = con.execute(
-        "SELECT snsId, userName, createTime, content FROM SnsInfo "
-        "WHERE content IS NOT NULL").fetchall()
-    con.close()
+    try:
+        rows = con.execute(
+            "SELECT snsId, userName, createTime, content FROM SnsInfo "
+            "WHERE content IS NOT NULL").fetchall()
+    finally:
+        con.close()
 
-    people = {}
+    posts_by_id = {}
+    extra_posts = []
     for sns_id, user, ctime, content in rows:
         top = _parse(bytes(content))
         if not user:
@@ -125,11 +144,31 @@ def scan_android(db_path):
                     "enc": fl.get(5) == 1,
                 })
 
-        t = dt.datetime.fromtimestamp(ts, TZ) if ts else dt.datetime(1970, 1, 1, tzinfo=TZ)
-        people.setdefault(user, []).append({
-            "snsId": str(sns_id), "time": t, "text": text, "media": media,
-        })
+        t = _safe_dt(ts)
+        key = str(sns_id) if sns_id not in (None, "", 0) else None
+        post = {
+            "snsId": str(sns_id), "time": t, "text": text,
+            "media": media, "wxid": user,
+        }
+        if key is None:
+            extra_posts.append(post)
+        else:
+            old = posts_by_id.get((user, key))
+            if old is None:
+                posts_by_id[(user, key)] = post
+            else:
+                if old["time"].year == 1970 and t.year != 1970:
+                    old["time"] = t
+                if len(text) > len(old["text"]):
+                    old["text"] = text
+                old["media"] = _merge_media(old["media"], media)
 
+    people = {}
+    for p in list(posts_by_id.values()) + extra_posts:
+        people.setdefault(p["wxid"], []).append({
+            "snsId": p["snsId"], "time": p["time"],
+            "text": p["text"], "media": p["media"],
+        })
     for v in people.values():
         v.sort(key=lambda p: p["time"])
     return people
@@ -138,13 +177,12 @@ def scan_android(db_path):
 # ---------------------------------------------------------------- iOS
 
 _URL_RE = re.compile(rb"(https?)://([a-z0-9]*)mmsns\.qpic\.cn/mmsns/([A-Za-z0-9_-]+)/(\d+)")
-_MD5_RE = re.compile(rb"\x1a\x20([0-9a-f]{32})")
 
 
 def _ios_media(buf):
-    """从 iOS Buffer 抠媒体项。
+    """从 iOS Buffer 提取媒体项。
 
-    媒体项字段顺序（本库实测）：f1=url  f2=type  f3=md5(可能为空)  f4=token  f5=enc  f6=key
+    媒体项字段顺序：f1=url  f2=type  f3=md5(可能为空)  f4=token  f5=enc  f6=key
     注意：/0 原图嵌在 /150 那一项的 f13 里，所以 URL 正则能同时命中两条。
     关键：不能假设「md5 后紧跟 key」——必须从 URL 之后按 protobuf 顺序解析。
     """
@@ -167,17 +205,12 @@ def _ios_media(buf):
             "url_thumb": "",
             "token": token,
             "key": str(key) if isinstance(key, int) else "",
-            "enc": (enc == 1) if isinstance(enc, int) else True,
+            "enc": (enc == 1) if isinstance(enc, int) else False,
             "size": size,
             "md5": _txt(d.get(3) or b""),
         })
-    # 同一 fileid 优先 /0 原图
-    best = {}
-    for it in out:
-        fid = it["url"].split("/mmsns/")[1].split("/")[0]
-        if fid not in best or (it["size"] == "0" and best[fid]["size"] != "0"):
-            best[fid] = it
-    return list(best.values())
+    # 同一 fileid 优先 /0 原图，其次保留带 token / key 的项
+    return _merge_media([], out)
 
 
 def _merge_media(old_media, new_media):
@@ -199,47 +232,50 @@ def _merge_media(old_media, new_media):
 
 def scan_ios(db_path):
     con = _ro_connect(db_path)
-    tabs = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    try:
+        tabs = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
 
-    posts = {}
-    scan_tables = ["MyWC_Timeline01", "MyWC_DataItem01"] + \
-                  sorted(t for t in tabs if t.startswith("MyWC01_"))
-    for table in scan_tables:
-        if table not in tabs:
-            continue
-        try:
-            rows = con.execute('SELECT Id, Buffer FROM "%s"' % table).fetchall()
-        except sqlite3.Error:
-            continue
-        for pid, buf in rows:
-            if not buf:
+        posts = {}
+        scan_tables = ["MyWC_Timeline01", "MyWC_DataItem01"] + \
+                      sorted(t for t in tabs if t.startswith("MyWC01_"))
+        for table in scan_tables:
+            if table not in tabs:
                 continue
-            b = bytes(buf)
-            top = _parse(b)
-            d = {}
-            for f, wt, v in top:
-                d.setdefault(f, v)
-            wxid = _txt(d.get(5) or b"")
-            if not wxid:
+            qname = table.replace('"', '""')
+            try:
+                rows = con.execute('SELECT Id, Buffer FROM "%s"' % qname).fetchall()
+            except sqlite3.Error:
                 continue
-            ts = d.get(7) if isinstance(d.get(7), int) else 0
-            text = _txt(d.get(23) or b"") if isinstance(d.get(23), (bytes, bytearray)) else ""
-            t = dt.datetime.fromtimestamp(ts, TZ) if ts else dt.datetime(1970, 1, 1, tzinfo=TZ)
-            media = _ios_media(b)
-            key = str(pid)
-            old = posts.get(key)
-            if old is None:
-                posts[key] = {
-                    "snsId": key, "time": t, "text": text,
-                    "media": media, "wxid": wxid,
-                }
-            else:
-                if old["time"].year == 1970 and ts:
-                    old["time"] = t
-                if len(text) > len(old["text"]):
-                    old["text"] = text
-                old["media"] = _merge_media(old["media"], media)
-    con.close()
+            for pid, buf in rows:
+                if not buf:
+                    continue
+                b = bytes(buf)
+                top = _parse(b)
+                d = {}
+                for f, wt, v in top:
+                    d.setdefault(f, v)
+                wxid = _txt(d.get(5) or b"")
+                if not wxid:
+                    continue
+                ts = d.get(7) if isinstance(d.get(7), int) else 0
+                text = _txt(d.get(23) or b"") if isinstance(d.get(23), (bytes, bytearray)) else ""
+                t = _safe_dt(ts)
+                media = _ios_media(b)
+                key = str(pid)
+                old = posts.get(key)
+                if old is None:
+                    posts[key] = {
+                        "snsId": key, "time": t, "text": text,
+                        "media": media, "wxid": wxid,
+                    }
+                else:
+                    if old["time"].year == 1970 and t.year != 1970:
+                        old["time"] = t
+                    if len(text) > len(old["text"]):
+                        old["text"] = text
+                    old["media"] = _merge_media(old["media"], media)
+    finally:
+        con.close()
 
     people = {}
     for p in posts.values():
@@ -300,15 +336,37 @@ def find_ios_db(root):
 
 
 def find_ios_contact_db(ios_db_path):
-    """在 wc005_008.db 附近找 WCDB_Contact.sqlite。"""
+    """在 wc005_008.db 附近有界查找 WCDB_Contact.sqlite（避免全盘递归）。"""
     p = Path(ios_db_path).resolve()
-    for up in (p.parent.parent / "DB" / "WCDB_Contact.sqlite",
-               p.parent / "DB" / "WCDB_Contact.sqlite",
-               p.parent / "WCDB_Contact.sqlite"):
-        if up.exists():
+    direct = [
+        p.parent / "WCDB_Contact.sqlite",
+        p.parent / "DB" / "WCDB_Contact.sqlite",
+    ]
+    if p.parent.parent != p.parent:
+        direct.extend([
+            p.parent.parent / "DB" / "WCDB_Contact.sqlite",
+            p.parent.parent / "WCDB_Contact.sqlite",
+        ])
+    for up in direct:
+        if up.is_file():
             return up
-    hits = list(p.parent.parent.rglob("WCDB_Contact.sqlite"))
-    return hits[0] if hits else None
+
+    # 仅在有限深度内检查同级/直接子目录，避免文件位于根目录或桌面时全盘 rglob
+    search_bases = [p.parent]
+    if p.parent.name.lower() == "wc" and p.parent.parent != p.parent:
+        search_bases.append(p.parent.parent)
+    for base in search_bases:
+        try:
+            entries = sorted(base.iterdir())
+        except OSError:
+            continue
+        for sub in entries:
+            if not sub.is_dir():
+                continue
+            cand = sub / "WCDB_Contact.sqlite"
+            if cand.is_file():
+                return cand
+    return None
 
 
 def find_contact_dbs(path):
@@ -335,16 +393,19 @@ def detect_kind(path):
     p = Path(path)
     if p.is_file():
         if p.suffix.lower() in (".db", ".sqlite"):
+            con = None
             try:
                 con = _ro_connect(p)
                 tabs = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-                con.close()
                 if "SnsInfo" in tabs:
                     return "android_db"
                 if any(t.startswith("MyWC") for t in tabs):
                     return "ios_db"
             except sqlite3.Error:
                 return None
+            finally:
+                if con is not None:
+                    con.close()
         return None
     if p.is_dir():
         if (p / "info.xml").exists() or (p / "backupinfo.ini").exists():

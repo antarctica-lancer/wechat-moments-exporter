@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """ISAAC-64 解密 + 图片格式嗅探。
 
-算法与参数来自已验证实现（sns_decrypt_final.py）：
+算法与参数（微信朋友圈加密图片规范）：
   ISAAC-64，初始常量 0x9E3779B97F4A7C13
   种子 = 媒体项的 key(uint64)，按 8 字节小端放进 randrsl[0]
   密钥流 = 每个 64 位输出字按大端摊成 8 字节，逐字节 XOR
@@ -97,7 +97,7 @@ class Isaac64:
 
 
 def decrypt(enc, key_int):
-    ks = Isaac64(key_int.to_bytes(8, "little")).keystream(len(enc))
+    ks = Isaac64((int(key_int) & MASK).to_bytes(8, "little")).keystream(len(enc))
     return bytes(a ^ b for a, b in zip(enc, ks))
 
 
