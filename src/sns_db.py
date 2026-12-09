@@ -389,7 +389,7 @@ def find_contact_db(path):
 # ---------------------------------------------------------------- 类型识别
 
 def detect_kind(path):
-    """返回 'android_db' / 'ios_db' / 'hisuite' / 'ios_backup' / None"""
+    """返回 'android_db' / 'ios_db' / 'hisuite' / 'coloros' / 'ios_backup' / None"""
     p = Path(path)
     if p.is_file():
         if p.suffix.lower() in (".db", ".sqlite"):
@@ -410,6 +410,9 @@ def detect_kind(path):
     if p.is_dir():
         if (p / "info.xml").exists() or (p / "backupinfo.ini").exists():
             return "hisuite"
+        import coloros_prep
+        if coloros_prep.is_coloros_backup_dir(p):
+            return "coloros"
         if find_ios_db(p) is not None:
             return "ios_backup"
     return None

@@ -9,6 +9,7 @@ import tempfile
 from pathlib import Path
 
 import android_prep
+import coloros_prep
 import downloader
 import ios_find
 import naming
@@ -296,6 +297,20 @@ def scan_source(kind, src, password, out_root):
             people = sns_db.scan_android(db)
         return people, {}, "来源：华为备份（通讯录加密，无法区分好友）"
 
+    if kind == "3":
+        print()
+        print("  正在按需解密 ColorOS 备份中的微信朋友圈数据库…")
+        print()
+
+        def on_line(s):
+            print("    " + s[:100])
+
+        with tempfile.TemporaryDirectory(prefix="wxcos_") as td:
+            db = coloros_prep.decrypt_and_extract(
+                src, password, Path(td), on_line=on_line)
+            people = sns_db.scan_android(db)
+        return people, {}, "来源：ColorOS 助手备份（通讯录加密，无法区分好友）"
+
     k = sns_db.detect_kind(src)
     if k == "android_db":
         return sns_db.scan_android(src), {}, "来源：安卓朋友圈数据库（无通讯录，无法区分好友）"
@@ -345,18 +360,22 @@ def run():
     print("  1) 苹果 iPhone 备份（iTunes / iMazing / 爱思 等，文件夹或 zip 都行）")
     print("  2) 华为备份（HiSuite / EMUI / HarmonyOS 2-4）")
     print(ui.c("     ※ 不支持 HarmonyOS NEXT（纯血鸿蒙）", "90"))
-    print("  3) 我已经有朋友圈数据库文件（.db）")
+    print("  3) OPPO / 一加 / realme 备份（ColorOS 助手电脑备份）")
+    print("  4) 我已经有朋友圈数据库文件（.db）")
     print()
-    kind = ui.ask_choice("输入编号回车", ("1", "2", "3"))
+    kind = ui.ask_choice("输入编号回车", ("1", "2", "3", "4"))
 
     # 第 2 步
     ui.title("第 2 步 / 共 6 步：指定备份位置")
-    if kind == "3":
+    if kind == "4":
         print("  请把 .db 文件拖进来（或粘贴完整路径）")
         print(ui.c("  支持 SnsMicroMsg.db（安卓）和 wc005_008.db（iOS）", "90"))
     elif kind == "2":
         print("  请把华为备份文件夹拖进来（或粘贴完整路径）")
         print(ui.c("  需包含 info.xml 与 com.tencent.mm*.tar", "90"))
+    elif kind == "3":
+        print("  请把 ColorOS 助手备份文件夹拖进来（或粘贴完整路径）")
+        print(ui.c("  默认位于 ColorOSData/BackupPath 下（包含 App 目录）", "90"))
     else:
         print("  请把备份文件夹拖进来（或粘贴完整路径）")
         print(ui.c("  zip 文件也可以直接拖", "90"))
@@ -372,6 +391,12 @@ def run():
         if not ok:
             raise RuntimeError("备份目录不对")
         password = ui.ask_password("  这个备份的密码")
+    elif kind == "3":
+        ok, msg = coloros_prep.validate_backup(src)
+        print("  " + (ui.c("✓ ", "32") + msg if ok else ui.c("✗ " + msg, "31")))
+        if not ok:
+            raise RuntimeError("备份目录不对")
+        password = ui.ask_password("  这个备份的密码（未加密可直接回车）")
 
     # 第 3 步
     ui.title("第 3 步 / 共 6 步：选择下载位置")

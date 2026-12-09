@@ -1,175 +1,90 @@
 # 朋友圈图片恢复工具
 
-从本地备份中重现您因为三天可见或被分组而看不到的朋友圈。支持 iPhone（iMazing / iTunes / Finder 等）未加密备份以及华为 HiSuite 备份。
+从本地备份中重现您因为三天可见或被分组而看不到的朋友圈。支持 iPhone（iMazing / iTunes / Finder 等）未加密备份、华为 HiSuite 备份以及 OPPO / 一加 / realme ColorOS 助手电脑备份。
 
 > **重要**
-> 本工具仅用于导出您本人合法持有的本地备份数据，不上传任何信息，也不修改原始备份文件。
+> 本工具仅用于导出您本人合法持有的本地备份数据，不上传任何信息，也不修改原始备份文件。请您自行确保对所处理的数据拥有合法权利。
 
 ---
 
 ## 工作原理
 
-微信客户端在浏览朋友圈时，会将已加载动态的元数据缓存到本地数据库中（iOS 为 `wc*_*.db`，安卓为 `SnsMicroMsg.db`），其中包括图片的 CDN 链接、访问令牌（token）以及加密图片所需的 ISAAC-64 密钥。
+微信客户端在浏览朋友圈时，会将已加载动态的元数据缓存到本地数据库中（iOS 为 `wc*_*.db`，安卓为 `SnsMicroMsg.db`），其中包括图片的url、访问令牌及ISAAC-64密钥。
 
-微信的朋友圈图片存储在独立的 CDN 服务器上，其访问权限与后续设置的朋友圈可见范围（例如“最近三天可见”或某个分组可见）相互独立。本工具通过解析本地备份数据库中的缓存记录，直接向 CDN 请求图片并在本地完成解密与重命名。
+微信的朋友圈图片存储在独立的CDN服务器上，其访问权限与后续设置的朋友圈可见范围（例如“最近三天可见”或某个分组可见）相互独立。本工具通过解析本地备份数据库中的缓存记录，直接向CDN请求图片并在本地完成解密与重命名。
 
 > **注意**
 > 只能恢复**曾经在手机上浏览过**的朋友圈动态；从未浏览过的动态不会出现在本地数据库中，无法恢复。如果该朋友圈被发布者删除则也无法恢复。
 
 ---
 
-## 平台支持与功能对比
+## 支持的数据源
 
-| 平台 | iOS | EMUI / HarmonyOS 2–4 | 现成数据库 |
-|---|---|---|---|
-| **支持的备份来源** | iMazing（整机备份或“导出 App 数据”）、iTunes、Finder、爱思助手等 | 华为手机助手（HiSuite）备份目录 | 直接提供 `wc*_*.db` 或 `SnsMicroMsg.db` |
-| **支持的形态** | 含 `Manifest.db` 的整机目录、含 `Documents/` 的 App 容器目录，或上述目录的 `.zip` / `.tar.gz` 压缩包 | 含 `info.xml` 与 `com.tencent.mm*.tar` 的备份目录 | 单个 `.db` 文件 |
-| **备份加密要求** | 仅支持**未加密**备份 | 支持加密备份，需输入备份密码解密 | 需为未加密数据库 |
-| **通讯录与身份识别** | 自动读取 `WCDB_Contact.sqlite`，显示 `wxid`、昵称、备注名，并区分“好友 / 非好友” | 安卓通讯录库（`EnMicroMsg.db`）已加密，**仅显示 `wxid`**，需通过“最近 20 条动态预览”确认人物 | iOS 库自动尝试关联同级通讯录；安卓库仅显示 `wxid` |
-| **不支持范围** | 加密的 iOS 备份 | HarmonyOS NEXT | 加密的聊天记录库 |
+| 数据源 | 备份来源 / 形态 | 加密支持 | 通讯录识别 | 限制 |
+|---|---|---|---|---|
+| **iOS** | iTunes / Finder / iMazing / 爱思（整机目录、App 容器或 `.zip` / `.tar.gz`） | 仅未加密备份 | 自动关联 `WCDB_Contact.sqlite`，显示备注/昵称并区分好友 | 不支持加密备份 |
+| **华为** | HiSuite 备份目录（含 `info.xml` 与 `com.tencent.mm*.tar`） | 支持加密（需密码） | `EnMicroMsg.db` 加密，仅显示 `wxid`（提供最近 20 条动态预览辅助辨认） | 不支持 HarmonyOS NEXT |
+| **欧加系** | ColorOS 助手电脑备份（含 `App/` 下 `5AA5` 容器，支持单文件与批次 ZIP） | 支持加密（需密码）与未加密 | 同上，仅显示 `wxid` | 需备份时勾选微信应用数据 |
+| **现成数据库** | 单个 `wc*_*.db` 或 `SnsMicroMsg.db` | 仅未加密库 | iOS 库自动查找同级通讯录；安卓仅 `wxid` | 不支持加密聊天库 |
 
----
-
-## 快速开始
-
-### 方式一：使用发行包（推荐）
-
-适用于 Windows 64 位系统，无需预先安装 Python。
-
-1. 前往 **Releases** 页面下载发行包。
-2. 将压缩包解压到路径较短的目录，避免触及 Windows 的 260 字符路径上限。
-3. 双击目录中的 **双击运行.bat** 启动工具。
-
-> **提示**
-> 发行包内嵌了未签名的便携版 Python，可能触发 Windows Defender 拦截。如遇提示，请在“Windows 安全中心 > 保护历史记录”中允许运行。
-
-### 方式二：从源码运行
-
-需要 Python 3.8 或更高版本。
-
-```bash
-pip install -r requirements.txt
-python src/main.py
-```
+已实测设备：iPhone 6s Plus、华为 Mate 20 Pro、一加 13。
 
 ---
 
-## 使用步骤
+## 使用
 
-启动后，按终端提示完成以下 6 个步骤：
+- **Windows 离线包**：从 Releases 下载压缩包，解压到较短路径后运行 `双击运行.bat`（内嵌未签名便携版 Python，如遇 Defender 拦截放行即可）。
+- **源码运行**（Python 3.8+）：
+  ```bash
+  pip install -r requirements.txt
+  python src/main.py
+  ```
+- **命令行单人导出**（直接指定 `.db`，自动识别 iOS / 安卓）：
+  ```bash
+  python src/backup_one.py <wxid> <输出目录> <数据库路径>
+  ```
 
-1. **选择备份类型**：选择 iPhone 备份、华为 HiSuite 备份或已有数据库文件。
-2. **指定备份位置**：将备份文件夹、压缩包或 `.db` 文件直接拖入终端窗口（或粘贴完整路径）。如选择华为备份，系统会验证目录结构并提示输入备份密码。
-3. **选择保存位置**：按 Enter 键使用默认目录（工具会自动选择剩余空间最大的可写磁盘），或输入自定义路径。
-4. **扫描并选择目标发布者**：
-   - iOS 备份可按“全部 / 只看好友 / 只看非好友”筛选列表。
-   - 按编号选择要导出的发布者，支持翻页浏览。
-5. **预览确认**：工具会显示该发布者最近 20 条动态的发布日期与正文摘要，便于核对身份（对仅显示 `wxid` 的华为备份尤为重要）。
-6. **下载与解密**：工具自动拉取原图、执行 ISAAC-64 解密、识别真实图片格式并保存。支持断点续传与 429 限流退避，完成后可继续选择下一位发布者导出。
-
-### 命令行单人导出
-
-如果已有提取好的数据库文件与目标 `wxid`，可直接运行命令行脚本跳过交互流程：
-
-```bash
-python src/backup_one.py <wxid> <输出目录> <数据库路径>
-```
-
-脚本会自动识别安卓 `SnsMicroMsg.db` 与 iOS `wc*_*.db`。
+导出结果按发布者分目录保存：自动执行解密、嗅探真实扩展名并还原文件发布时间戳，同时生成 `_list.csv`（动态清单）、`_manifest.json`（进度记录）和 `_failures.txt`（失败链接）。
 
 ---
 
-## 输出文件说明
-
-工具会为每位发布者创建独立子目录。
-
-**命名与时间规则**：
-
-- **特殊字符**：Emoji 及不可显示字符替换为 `□`；Windows 非法文件名字符（`\ / : * ? " < > |`）替换为 `_`。
-- **长度与空文本**：正文超过 40 个字符自动截断（当保存路径较长时会动态缩短上限）；无有效文字时记为 `无文字`。
-- **同日重名**：同一天内存在清洗后正文相同的多条动态时，在正文后追加 4 位哈希区分。
-- **格式与时间**：根据文件头自动写入扩展名并将文件的修改时间与创建时间（Windows）还原为该条朋友圈的发布时间。
-
-**辅助文件**：
-
-| 文件名 | 说明 |
-|---|---|
-| `_list.csv` | 该发布者的动态清单（发布时间、正文、图片数），UTF-8 BOM 编码，可直接用 Excel 打开 |
-| `_manifest.json` | 已完成项记录，用于中断后的断点续传 |
-| `_failures.txt` | 下载失败的条目与链接清单 |
-
----
-
-## Q&A
-
-- **华为备份为何无法显示昵称和备注？**
-  安卓微信将通讯录保存在加密的 `EnMicroMsg.db` 中，解密密钥与设备信息强绑定且随版本变化，您可以借助第 5 步的“最近 20 条动态预览”判断每个 `wxid` 对应的联系人。
-- **华为备份解密较慢且占用空间较大**
-  解密过程需要通过 `kobackup-decrypt` 将加密分卷还原为 `.tar` 归档后再抽取 `SnsMicroMsg.db`，耗时与备份体积成正比，请确保输出目录所在磁盘留有充足的临时空间。
-- **为什么部分图片会下载失败？**
-  下载过程需要联网。部分引用自公众号图床（`mmbiz.qpic.cn`）的历史图片或已从 CDN 彻底清除的资源无法拉取，这类记录会写入 `_failures.txt`。
-- **为什么不支持 HarmonyOS NEXT？**
-  HarmonyOS NEXT 采用了全新的备份结构与沙盒机制，不再兼容旧版 HiSuite 备份格式。
-- **目前尝试了什么设备？**
-  iPhone 6sp和华为mate 20 pro。
-
----
-
-## 结构
+## 项目结构与构建
 
 ```text
 .
-├── LICENSE                   # MIT 许可证
-├── build.py                  # 离线发行包构建脚本
-├── requirements.txt          # Python 依赖清单
+├── build.py                      # Windows 离线发行包构建
+├── requirements.txt
 ├── src/
-│   ├── main.py               # 六步交互式主入口
-│   ├── backup_one.py         # 命令行单人导出入口
-│   ├── ios_find.py           # iOS 多形态备份定位（整机 / 容器 / 压缩包）
-│   ├── android_prep.py       # 华为 HiSuite 备份校验、解密与抽库
-│   ├── sns_db.py             # 安卓与 iOS 朋友圈数据库及通讯录解析（Protobuf）
-│   ├── downloader.py         # 图片拉取、限流退避、断点续传与时间戳还原
-│   ├── isaac64.py            # ISAAC-64 流解密与图片格式嗅探
-│   ├── naming.py             # 文件名清洗、截断与去重规则
-│   └── ui.py                 # 终端表格、进度条与交互组件
-├── tests/
-│   └── test_core.py          # 核心模块单元测试（标准库 unittest）
-└── third_party/
-    └── kobackup-decrypt/     # 华为备份解密组件（MIT）
+│   ├── main.py                   # 交互式 TUI
+│   ├── backup_one.py             # 命令行单人导出
+│   ├── ios_find.py               # iOS 多形态备份定位
+│   ├── android_prep.py           # HiSuite流式解密与抽库
+│   ├── coloros_prep.py           # ColorOS助手流式解密与抽库
+│   ├── sns_db.py                 # 安卓 / iOS朋友圈库与iOS通讯录解析
+│   ├── downloader.py             # 拉取、退避、断点续传与时间戳还原
+│   ├── isaac64.py                # ISAAC-64 解密与图片格式嗅探
+│   ├── naming.py                 # 文件名清洗、截断与去重
+│   └── ui.py                     # 终端界面组件
+├── tests/test_core.py            # 单元测试
+└── third_party/kobackup-decrypt/ # 华为备份解密组件
 ```
 
----
-
-## 构建离线发行包
-
-`build.py` 仅依赖 Python 3.8+ 标准库。运行后会自动拉取 Windows 嵌入式 Python 与 `pycryptodome` wheel，执行源码隐私泄露检查和运行时自检，并在 `dist/` 目录生成离线压缩包：
+运行测试与打包离线发行包（产物输出至 `dist/`）：
 
 ```bash
-python build.py --version 1.0.0
+python -m unittest discover -s tests
+python build.py --version 1.1.0                # 可加 --proxy http://127.0.0.1:7897
 ```
-
-如需通过代理下载构建依赖：
-
-```bash
-python build.py --version 1.0.0 --proxy http://127.0.0.1:7897
-```
-
-构建完成后终端会输出产物路径、体积与 SHA256 校验值，可直接用于发布说明。
 
 ---
 
-## 第三方组件
+## Credits & Third-Party
 
-| 组件 | 用途 | 许可证 |
-|---|---|---|
-| [kobackup-decrypt](https://github.com/uncognic/kobackup-decrypt) | 华为 HiSuite 备份解密 | MIT |
-| [pycryptodome](https://www.pycryptodome.org/) | 加密与解密基础库 | BSD-2-Clause |
-| Python 嵌入式发行版 | 离线发行包内置运行时 | PSF License |
+- [kobackup-decrypt](https://github.com/uncognic/kobackup-decrypt) 华为 HiSuite 备份解密逻辑与密钥派生
+- [coloros-pctool-backup-decrypt](https://github.com/djasdh/coloros-pctool-backup-decrypt) ColorOS 助手备份解密逻辑
+- [pycryptodome](https://www.pycryptodome.org/) AES 加解密基础库
+- Python 嵌入式发行版
 
----
+## License
 
-## 免责声明与许可证
-
-仅用于备份与导出使用者本人合法拥有的微信数据。您应自行确保对数据拥有合法权利并承担相应责任；作者不对滥用负责。
-
-本项目基于 MIT License 开源。
+MIT

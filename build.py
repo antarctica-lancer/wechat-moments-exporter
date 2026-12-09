@@ -157,7 +157,7 @@ def self_test(stage):
         "import sqlite3",
         "import Crypto.Cipher.AES",
         "import sys; sys.path.insert(0, %r); import naming, sns_db, ios_find, "
-        "downloader, isaac64, android_prep, ui, main, backup_one" % str(tool),
+        "downloader, isaac64, android_prep, coloros_prep, ui, main, backup_one" % str(tool),
         "import sys; sys.path.insert(0, %r); import android_prep; "
         "p = android_prep.find_decryptor(); assert p and p.exists(); "
         "android_prep._load_decryptor_module(p)" % str(tool),

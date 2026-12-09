@@ -25,6 +25,7 @@ sys.path.insert(0, str(ROOT / "src"))
 
 import android_prep
 import build as build_mod
+import coloros_prep
 import downloader
 import ios_find
 import isaac64
@@ -405,6 +406,221 @@ class TestAndroidPrep(unittest.TestCase):
             with self.assertRaises(RuntimeError) as ctx:
                 android_prep.decrypt_and_extract(bdir, "wrong-password", work)
             self.assertIn("密码", str(ctx.exception))
+
+
+def _make_5aa5_container(meta, payload, password=None):
+    import hashlib
+    meta = dict(meta)
+    meta.setdefault("length", len(payload))
+    meta["md5"] = hashlib.sha256(payload).hexdigest()
+    hdr = json.dumps(meta, ensure_ascii=False).encode("utf-8")
+    if password:
+        key = coloros_prep.derive_key(password)
+        full = len(payload) - (len(payload) % 16)
+        enc = (_AES.new(key, _AES.MODE_ECB).encrypt(payload[:full]) + payload[full:]) if full else payload
+    else:
+        enc = payload
+    return b"5AA5" + ("%08d" % len(hdr)).encode("ascii") + hdr + enc
+
+
+class TestColorosPrep(unittest.TestCase):
+    def test_validate_backup_errors_and_detection(self):
+        with tempfile.TemporaryDirectory() as td:
+            td = Path(td)
+            ok, msg = coloros_prep.validate_backup(td / "missing")
+            self.assertFalse(ok)
+            self.assertIn("不是文件夹", msg)
+
+            empty = td / "empty_cos"
+            (empty / "App").mkdir(parents=True)
+            (empty / "check.ini").write_text("[DATE]\n", encoding="utf-8")
+            self.assertEqual(sns_db.detect_kind(empty), "coloros")
+            ok, msg = coloros_prep.validate_backup(empty)
+            self.assertFalse(ok)
+            self.assertIn("没有找到应用数据容器", msg)
+
+            no_wx = td / "no_wechat"
+            (no_wx / "App").mkdir(parents=True)
+            (no_wx / "App" / "c1").write_bytes(
+                _make_5aa5_container(
+                    {"packageName": "com.other.app", "path": "/data/user/0/com.other.app/a.txt", "name": "a.txt"},
+                    b"hello",
+                )
+            )
+            ok, msg = coloros_prep.validate_backup(no_wx)
+            self.assertFalse(ok)
+            self.assertIn("没有微信", msg)
+
+            wx_no_sns = td / "wx_no_sns"
+            (wx_no_sns / "App").mkdir(parents=True)
+            (wx_no_sns / "App" / "c1").write_bytes(
+                _make_5aa5_container(
+                    {"packageName": "com.tencent.mm", "path": "/data/app/base.apk", "name": "base.apk"},
+                    b"apkbytes",
+                )
+            )
+            ok, msg = coloros_prep.validate_backup(wx_no_sns)
+            self.assertFalse(ok)
+            self.assertIn("SnsMicroMsg.db", msg)
+
+    @unittest.skipUnless(_AES is not None, "pycryptodome not installed")
+    def test_decrypt_loose_and_batch_zip_with_wal_and_clone_user(self):
+        with tempfile.TemporaryDirectory() as td:
+            td = Path(td)
+            # 构造启用 WAL 的主库（写入一条未 checkpoint 的动态，确保 WAL 被真实合并读取）
+            src_db = td / "SnsMicroMsg.db"
+            con = sqlite3.connect(src_db)
+            con.execute("PRAGMA journal_mode=WAL")
+            con.execute("PRAGMA wal_autocheckpoint=0")
+            con.execute("CREATE TABLE SnsInfo (snsId INTEGER, userName TEXT, createTime INTEGER, content BLOB)")
+            m1 = _pb_bytes(5, _pb_bytes(4, b"https://mmsns.qpic.cn/mmsns/cos1/0"))
+            content = (
+                _pb_bytes(2, b"user_cos")
+                + _pb_int(4, 1700000000)
+                + _pb_bytes(5, "ColorOS测试".encode("utf-8"))
+                + _pb_bytes(8, m1)
+            )
+            con.execute("INSERT INTO SnsInfo VALUES (101, 'user_cos', 1700000000, ?)", (content,))
+            con.commit()
+            wal_bytes = Path(str(src_db) + "-wal").read_bytes()
+            db_bytes = src_db.read_bytes()
+            con.close()
+            self.assertGreater(len(wal_bytes), 0)
+
+            # 构造非 16 字节对齐的批次 ZIP（包含 SnsMicroMsg.db-wal 与无关杂文件）
+            zip_buf = io.BytesIO()
+            with zipfile.ZipFile(zip_buf, "w", zipfile.ZIP_DEFLATED) as zf:
+                zf.writestr(
+                    "/data/user/0/com.tencent.mm/MicroMsg/acct_main/SnsMicroMsg.db-wal",
+                    wal_bytes,
+                )
+                zf.writestr("/data/user/0/com.tencent.mm/cache/junk.bin", b"junk" * 17)
+            zip_bytes = zip_buf.getvalue()
+            # 故意确保尾部不是 16 的倍数（zip comment 兼容尾部字节）
+            if len(zip_bytes) % 16 == 0:
+                zip_buf = io.BytesIO()
+                with zipfile.ZipFile(zip_buf, "w", zipfile.ZIP_DEFLATED) as zf:
+                    zf.comment = b"tail!"
+                    zf.writestr(
+                        "/data/user/0/com.tencent.mm/MicroMsg/acct_main/SnsMicroMsg.db-wal",
+                        wal_bytes,
+                    )
+                zip_bytes = zip_buf.getvalue()
+            self.assertNotEqual(len(zip_bytes) % 16, 0)
+
+            # 构造一个分身（userId=999）较小库，验证隔离且返回较大主库
+            small_db = td / "small.db"
+            con2 = sqlite3.connect(small_db)
+            con2.execute("CREATE TABLE SnsInfo (snsId INTEGER, userName TEXT, createTime INTEGER, content BLOB)")
+            con2.commit()
+            con2.close()
+            small_bytes = small_db.read_bytes()
+            # 给主库补一条记录在 checkpoint 后让体积显著大于小库（或确认 db_bytes >= small_bytes）
+            bdir = td / "2026-12-09_OnePlus13"
+            app_dir = bdir / "App"
+            app_dir.mkdir(parents=True)
+            (bdir / "check.ini").write_text("[DATE]\n", encoding="utf-8")
+
+            password = "-cos-密码-114514"
+            # 主库（LOOSE 单文件）
+            (app_dir / "uuid-main-db").write_bytes(
+                _make_5aa5_container(
+                    {
+                        "packageName": "com.tencent.mm",
+                        "name": "SnsMicroMsg.db",
+                        "path": "/data/user/0/com.tencent.mm/MicroMsg/acct_main/SnsMicroMsg.db",
+                        "userId": 0,
+                    },
+                    db_bytes,
+                    password=password,
+                )
+            )
+            # WAL（Batch ZIP）
+            (app_dir / "uuid-wal-zip").write_bytes(
+                _make_5aa5_container(
+                    {
+                        "packageName": "com.tencent.mm",
+                        "name": "9_16_11.zip",
+                        "path": "/data/9_16_11.zip",
+                        "userId": 0,
+                        "zipInfo": {
+                            "fileList": [
+                                "/data/user/0/com.tencent.mm/MicroMsg/acct_main/SnsMicroMsg.db-wal",
+                                "/data/user/0/com.tencent.mm/cache/junk.bin",
+                            ]
+                        },
+                    },
+                    zip_bytes,
+                    password=password,
+                )
+            )
+            # 分身小库（userId=999）
+            (app_dir / "uuid-clone-db").write_bytes(
+                _make_5aa5_container(
+                    {
+                        "packageName": "com.tencent.mm",
+                        "name": "SnsMicroMsg.db",
+                        "path": "/data/user/999/com.tencent.mm/MicroMsg/acct_main/SnsMicroMsg.db",
+                        "userId": 999,
+                    },
+                    small_bytes,
+                    password=password,
+                )
+            )
+
+            # 备份根目录与直接拖入 App 目录都应校验通过
+            ok, msg = coloros_prep.validate_backup(bdir)
+            self.assertTrue(ok, msg)
+            ok_app, _ = coloros_prep.validate_backup(app_dir)
+            self.assertTrue(ok_app)
+            self.assertEqual(sns_db.detect_kind(bdir), "coloros")
+
+            work = td / "work"
+            out_db = coloros_prep.decrypt_and_extract(bdir, password, work)
+            self.assertTrue(out_db.exists())
+            self.assertFalse((work / "_cos_tmp").exists())
+            # 两个账号隔离存放
+            self.assertTrue((work / "sns" / "acct_main" / "SnsMicroMsg.db").exists())
+            self.assertTrue((work / "sns" / "u999_acct_main" / "SnsMicroMsg.db").exists())
+            # 确认 WAL 中的数据可被 scan_android 正确读出
+            people = sns_db.scan_android(work / "sns" / "acct_main" / "SnsMicroMsg.db")
+            self.assertIn("user_cos", people)
+            self.assertEqual(people["user_cos"][0]["text"], "ColorOS测试")
+
+            # 错密码与空密码必须明确报错
+            with self.assertRaises(RuntimeError) as ctx:
+                coloros_prep.decrypt_and_extract(bdir, "wrong-pw", work)
+            self.assertIn("密码", str(ctx.exception))
+            with self.assertRaises(RuntimeError) as ctx2:
+                coloros_prep.decrypt_and_extract(bdir, "", work)
+            self.assertIn("加密", str(ctx2.exception))
+
+    def test_unencrypted_5aa5_container(self):
+        with tempfile.TemporaryDirectory() as td:
+            td = Path(td)
+            src_db = td / "SnsMicroMsg.db"
+            con = sqlite3.connect(src_db)
+            con.execute("CREATE TABLE SnsInfo (snsId INTEGER, userName TEXT, createTime INTEGER, content BLOB)")
+            con.commit()
+            con.close()
+            db_bytes = src_db.read_bytes()
+
+            app_dir = td / "cos_plain" / "App"
+            app_dir.mkdir(parents=True)
+            (app_dir / "plain1").write_bytes(
+                _make_5aa5_container(
+                    {
+                        "packageName": "com.tencent.mm",
+                        "name": "SnsMicroMsg.db",
+                        "path": "/data/user/0/com.tencent.mm/MicroMsg/acct_p/SnsMicroMsg.db",
+                        "userId": 0,
+                    },
+                    db_bytes,
+                    password=None,
+                )
+            )
+            out_db = coloros_prep.decrypt_and_extract(td / "cos_plain", "", td / "work")
+            self.assertEqual(out_db.read_bytes(), db_bytes)
 
 
 class TestSnsDb(unittest.TestCase):
